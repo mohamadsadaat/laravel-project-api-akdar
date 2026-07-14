@@ -9,6 +9,7 @@ use App\Models\DoctorScheduleRule;
 use App\Models\DoctorTimeOff;
 use App\Models\MedicalRecord;
 use App\Models\PatientProfile;
+use App\Models\VitalMeasurement;
 use App\Support\ApiData;
 use App\Support\AppointmentAvailability;
 use Carbon\Carbon;
@@ -76,6 +77,41 @@ class DoctorDashboardController extends Controller
         $appointments = $query->paginate($data['per_page'] ?? 30)->withQueryString();
 
         return response()->json(ApiData::paginated($appointments, fn (Appointment $appointment) => ApiData::staffAppointment($appointment)));
+    }
+
+    public function createAppointment(Request $request)
+    {
+        $doctor = $this->doctorFor($request);
+        $data = $request->validate([
+            'patient_id' => ['required', 'integer', 'exists:patient_profiles,id'],
+            'starts_at' => ['required', 'date'],
+            'duration_minutes' => ['required', 'integer', 'between:5,180'],
+            'status' => ['nullable', Rule::in(['pending', 'confirmed'])],
+            'reason' => ['nullable', 'string', 'max:2000'],
+        ]);
+
+        $startsAt = Carbon::parse($data['starts_at']);
+        $duration = (int) $data['duration_minutes'];
+
+        $appointment = DB::transaction(function () use ($doctor, $data, $startsAt, $duration): Appointment {
+            $lockedDoctor = Doctor::query()->whereKey($doctor->id)->lockForUpdate()->firstOrFail();
+            $endsAt = AppointmentAvailability::assertAvailable($lockedDoctor, $startsAt, $duration);
+
+            return Appointment::create([
+                'patient_id' => $data['patient_id'],
+                'doctor_id' => $lockedDoctor->id,
+                'facility_id' => $lockedDoctor->facility_id,
+                'starts_at' => $startsAt,
+                'ends_at' => $endsAt,
+                'duration_minutes' => $duration,
+                'status' => $data['status'] ?? 'confirmed',
+                'reason' => $data['reason'] ?? null,
+            ]);
+        });
+
+        $appointment->load(['patient.user', 'doctor.specialty', 'doctor.facility', 'facility']);
+
+        return response()->json(['data' => ApiData::staffAppointment($appointment)], 201);
     }
 
     public function availability(Request $request)
@@ -215,10 +251,27 @@ class DoctorDashboardController extends Controller
         return response()->json(['data' => ApiData::staffAppointment($appointment)]);
     }
 
+    public function patients(Request $request)
+    {
+        $doctor = $this->doctorFor($request);
+
+        $patients = PatientProfile::query()
+            ->with('user')
+            ->whereHas('user', fn ($query) => $query->where('status', 'active'))
+            ->whereHas('appointments', fn ($query) => $query->where('doctor_id', $doctor->id))
+            ->orderByDesc('created_at')
+            ->limit(100)
+            ->get()
+            ->map(fn (PatientProfile $patient) => ApiData::patientSummary($patient))
+            ->values();
+
+        return response()->json(['data' => $patients]);
+    }
+
     public function patient(Request $request, PatientProfile $patient)
     {
         $doctor = $this->doctorFor($request);
-        abort_unless(Appointment::where('doctor_id', $doctor->id)->where('patient_id', $patient->id)->exists(), 404);
+        $this->ensurePatientBelongsToDoctor($doctor, $patient);
 
         $patient->load('user', 'allergies');
 
@@ -253,6 +306,75 @@ class DoctorDashboardController extends Controller
                 ->map(fn ($measurement) => ApiData::vital($measurement))
                 ->values(),
         ]]);
+    }
+
+    public function createPatientRecord(Request $request, PatientProfile $patient)
+    {
+        $doctor = $this->doctorFor($request);
+        $this->ensurePatientBelongsToDoctor($doctor, $patient);
+
+        $data = $request->validate([
+            'recorded_at' => ['nullable', 'date'],
+            'type' => ['required', Rule::in(['visit', 'checkup', 'vaccine'])],
+            'title' => ['required', 'string', 'max:255'],
+            'diagnosis' => ['nullable', 'string', 'max:2000'],
+            'notes' => ['nullable', 'string', 'max:6000'],
+        ]);
+
+        $record = MedicalRecord::create([
+            'patient_id' => $patient->id,
+            'doctor_id' => $doctor->id,
+            'facility_id' => $doctor->facility_id,
+            'recorded_at' => isset($data['recorded_at']) ? Carbon::parse($data['recorded_at']) : now(),
+            'type' => $data['type'],
+            'title' => $data['title'],
+            'diagnosis' => $data['diagnosis'] ?? null,
+            'notes' => $data['notes'] ?? null,
+        ]);
+
+        $record->load(['doctor.specialty', 'doctor.facility', 'facility']);
+
+        return response()->json(['data' => ApiData::medicalRecord($record)], 201);
+    }
+
+    public function updatePatientProfile(Request $request, PatientProfile $patient)
+    {
+        $doctor = $this->doctorFor($request);
+        $this->ensurePatientBelongsToDoctor($doctor, $patient);
+
+        $data = $request->validate([
+            'blood_type' => ['nullable', Rule::in(['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'])],
+        ]);
+
+        $patient->update($data);
+        $patient->load('user');
+
+        return response()->json(['data' => ApiData::patientSummary($patient)]);
+    }
+
+    public function createPatientVital(Request $request, PatientProfile $patient)
+    {
+        $doctor = $this->doctorFor($request);
+        $this->ensurePatientBelongsToDoctor($doctor, $patient);
+
+        $data = $request->validate([
+            'type' => ['required', 'string', 'max:100'],
+            'value' => ['required', 'numeric'],
+            'unit' => ['required', 'string', 'max:32'],
+            'measured_at' => ['nullable', 'date'],
+            'source' => ['nullable', 'string', 'max:255'],
+        ]);
+
+        $measurement = VitalMeasurement::create([
+            'patient_id' => $patient->id,
+            'type' => $data['type'],
+            'value' => $data['value'],
+            'unit' => $data['unit'],
+            'measured_at' => isset($data['measured_at']) ? Carbon::parse($data['measured_at']) : now(),
+            'source' => $data['source'] ?? 'doctor_dashboard',
+        ]);
+
+        return response()->json(['data' => ApiData::vital($measurement)], 201);
     }
 
     public function schedule(Request $request)
@@ -329,5 +451,13 @@ class DoctorDashboardController extends Controller
         abort_unless($doctor, 403, 'No doctor profile is linked to this account.');
 
         return $doctor;
+    }
+
+    private function ensurePatientBelongsToDoctor(Doctor $doctor, PatientProfile $patient): void
+    {
+        abort_unless(
+            Appointment::where('doctor_id', $doctor->id)->where('patient_id', $patient->id)->exists(),
+            404,
+        );
     }
 }

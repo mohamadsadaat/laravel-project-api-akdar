@@ -59,10 +59,15 @@ Route::prefix('v1')->group(function (): void {
     Route::prefix('doctor-dashboard')->middleware(['auth:sanctum', 'role:doctor'])->controller(DoctorDashboardController::class)->group(function (): void {
         Route::get('overview', 'overview');
         Route::get('appointments', 'appointments');
+        Route::post('appointments', 'createAppointment');
         Route::get('availability', 'availability');
         Route::patch('appointments/{appointment}/status', 'updateAppointmentStatus');
         Route::patch('appointments/{appointment}/reschedule', 'rescheduleAppointment');
+        Route::get('patients', 'patients');
         Route::get('patients/{patient}', 'patient');
+        Route::patch('patients/{patient}/profile', 'updatePatientProfile');
+        Route::post('patients/{patient}/records', 'createPatientRecord');
+        Route::post('patients/{patient}/vitals', 'createPatientVital');
         Route::get('schedule', 'schedule');
         Route::put('schedule', 'updateSchedule');
         Route::post('time-offs', 'createTimeOff');
@@ -74,9 +79,11 @@ Route::prefix('v1')->group(function (): void {
         Route::patch('users/{user}', 'updateUser');
         Route::get('appointments', 'appointments');
         Route::get('doctors', 'doctors');
+        Route::post('doctors', 'createDoctor');
         Route::patch('doctors/{doctor}', 'updateDoctor');
         Route::get('catalogs', 'catalogs');
-        Route::post('specialties', 'upsertSpecialty');
+        Route::post('specialties', 'createSpecialty');
+        Route::post('facilities', 'createFacility');
         Route::get('support', 'supportSummary');
     });
 });
